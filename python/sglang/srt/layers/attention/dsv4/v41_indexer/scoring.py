@@ -25,7 +25,7 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_paged_v2,
 )
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_platform, get_serving
 from sglang.srt.utils.common import async_h2d
 
 from .types import DecodeInputs, PrefillInputs
@@ -121,6 +121,7 @@ def _index_q_and_weights(
     q_lora: torch.Tensor,
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
+    prefill: bool,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp4 index queries ``[rows, heads, 64]`` int8 with ``[rows, heads]`` packed
     ue8m0 scales, and fp32 head weights ``[rows, heads]``."""
@@ -130,7 +131,7 @@ def _index_q_and_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
         positions,
-        indexer.head_weights_raw(x),
+        indexer.head_weights_raw(x, prefill=prefill),
         indexer.head_weight_scale,
     )
     return q_fp4.view(rows, heads, 64), q_sf.view(rows, heads), weights
@@ -148,6 +149,7 @@ def get_deep_gemm_decode_data(
         q_lora=inputs.q_lora,
         freqs_cis=inputs.freqs_cis,
         positions=inputs.positions,
+        prefill=False,
     )
     bs = q_fp4.shape[0]
     q_fp4 = q_fp4.view(bs, 1, indexer.n_local_heads, 64)
@@ -194,6 +196,7 @@ def get_deep_gemm_prefill_data(
         q_lora=inputs.q_lora,
         freqs_cis=inputs.freqs_cis,
         positions=pos,
+        prefill=True,
     )
     return DeepGEMMPrefillData(
         k_slots=req_to_token[pool_rows, position * ratio].to(torch.int64) // ratio,
@@ -229,23 +232,50 @@ def score_tiles(
     )
 
 
+def topk_ragged(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    offsets: torch.Tensor,
+    deterministic: bool = False,
+) -> None:
+    if not deterministic:
+        from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
+
+        topk_transform_ragged_v2(logits, lengths, out_offsets=offsets, out_indices=out)
+        return
+
+    # Keep membership and reduction order stable when a resumed prefix can
+    # reach a different Prefill batch shape on this branch.
+    columns = torch.arange(logits.shape[-1], device=logits.device)
+    scores = logits.masked_fill(columns[None, :] >= lengths[:, None], float("-inf"))
+    width = min(out.shape[-1], logits.shape[-1])
+    chosen = scores.argsort(dim=-1, descending=True, stable=True)[:, :width]
+    positions = chosen.sort(dim=-1).values
+    out.fill_(-1)
+    out[:, :width] = torch.where(
+        positions < lengths[:, None], positions + offsets[:, None], -1
+    )
+
+
 def dense_prefill_topk(
     data: DeepGEMMPrefillData,
     kv: Tuple[torch.Tensor, torch.Tensor],
     *,
     out: torch.Tensor,
 ) -> None:
-    """Request-local compressed positions into ``out``, ``-1`` padded, unordered."""
-    from sglang.kernels.ops.attention.dsv4 import topk_transform_ragged_v2
+    """Request-local compressed positions into ``out``, ``-1`` padded."""
 
     # Score columns are request-relative, so a zero offset emits request-local positions.
     zero_offsets = torch.zeros_like(data.request_starts)
     for tile, logits in score_tiles(data, kv, width_align=4):
-        topk_transform_ragged_v2(
+        topk_ragged(
             logits,
             data.compress_lens[tile],
-            out_offsets=zero_offsets[tile],
-            out_indices=out[tile],
+            offsets=zero_offsets[tile],
+            out=out[tile],
+            deterministic=bool(get_serving().durable_session_checkpoint_dir),
         )
         # Free this tile's logits before the generator scores the next one.
         del logits
@@ -296,7 +326,7 @@ def prefill_requests(
     assert req is not None, "the torch indexer needs the batch's rows"
     inputs.reset_outputs()
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
-    weights = indexer.head_weights(inputs.x)
+    weights = indexer.head_weights(inputs.x, prefill=True)
     # A compressed position is visible once the query has passed its last token.
     compress_lens = (pos + 1) // ratio
     topk = indexer.index_topk

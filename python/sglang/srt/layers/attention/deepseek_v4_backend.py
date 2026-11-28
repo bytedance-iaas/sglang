@@ -311,7 +311,7 @@ def _low_ratio_source_projections(layer, x, q_lora, positions, bufs):
     if layer.indexer is not None:
         indexer = layer.indexer
         put("q", indexer.queries(q_lora[:real], layer.freqs_cis[positions[:real]]))
-        put("w", indexer.head_weights(x[:real]))
+        put("w", indexer.head_weights(x[:real], prefill=True))
 
 
 def _bcg_low_ratio_source_projections(*args):

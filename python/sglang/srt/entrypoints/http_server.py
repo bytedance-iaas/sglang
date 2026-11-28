@@ -519,6 +519,10 @@ from sglang.srt.runtime_context import (
 elastic_ep_router.route_class = ORJSONRoute
 app.include_router(elastic_ep_router)
 
+from sglang.srt.session.durable_api import create_durable_router
+
+app.include_router(create_durable_router(lambda: get_global_state().tokenizer_manager))
+
 
 def _anthropic_validation_message(raw_errors) -> str:
     """Render Pydantic-style errors for an Anthropic /v1/messages route.

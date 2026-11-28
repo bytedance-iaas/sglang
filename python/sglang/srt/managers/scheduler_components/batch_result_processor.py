@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
     from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+    from sglang.srt.session.checkpoint_publisher import Dsv41CheckpointPublisher
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,7 @@ class SchedulerBatchResultProcessor:
     output_streamer: SchedulerOutputStreamer
     beam_coordinator: BeamCoordinator
     abort_request: Callable
+    durable_checkpoints: Optional[Dsv41CheckpointPublisher] = None
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -374,10 +376,11 @@ class SchedulerBatchResultProcessor:
                         if sampling_mask_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
-                        release_kv_cache(
+                        self._retire_completed_target(
                             req,
-                            self.tree_cache,
                             checkpoint=sampling_mask_finish_reason is None,
+                            lengths=batch.seq_lens_cpu,
+                            idx=i,
                         )
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
@@ -1429,11 +1432,25 @@ class SchedulerBatchResultProcessor:
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+                self._retire_completed_target(
+                    req, checkpoint=checkpoint, lengths=batch.seq_lens_cpu, idx=i
+                )
 
             req.time_stats.set_completion_time()
 
         self._maybe_collect_customized_info(i, req, logits_output)
+
+    def _retire_completed_target(
+        self, req: Req, *, checkpoint: bool, lengths: torch.Tensor | None, idx: int
+    ) -> None:
+        if (
+            checkpoint
+            and lengths is not None
+            and self.durable_checkpoints is not None
+            and getattr(req, "durable_checkpoint_attempt", None) is not None
+        ):
+            self.durable_checkpoints.capture(req, int(lengths[idx]))
+        release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
     def _maybe_update_reasoning_tokens(
         self,
