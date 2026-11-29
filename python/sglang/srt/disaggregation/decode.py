@@ -126,6 +126,12 @@ from sglang.srt.runtime_context import (
     get_memory,
     get_parallel,
 )
+from sglang.srt.session.durable_pd_fence import (
+    DurableDecodeFence,
+    DurableReceiveGatedKVReceiver,
+    DurableReceiveValidation,
+)
+from sglang.srt.session.durable_types import PD_CACHE_MISS
 from sglang.srt.utils import ceil_align, get_num_new_pages, is_npu
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -366,6 +372,8 @@ class DecodeRequest:
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+    durable_receive_validation: Optional[DurableReceiveValidation] = None
+    durable_receive_failed: bool = False
 
     @property
     def seqlen(self) -> int:
@@ -2399,6 +2407,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    durable_fence: Optional[DurableDecodeFence] = None
 
     def __init__(
         self,
@@ -2418,6 +2427,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
         self.tree_cache = tree_cache
         self.spec_algorithm = scheduler.spec_algorithm
+        self.durable_fence = DurableDecodeFence.for_worker()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
         self.staging_handler = None
         self.enable_deferred_kv_release = (
@@ -2614,14 +2624,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.time_stats.set_wait_queue_entry_time()
         return
 
+    def _pollers(self) -> list:
+        check_hicache = self.scheduler.enable_decode_hicache
+        if (fence := getattr(self, "durable_fence", None)) is not None:
+            return [
+                DurableReceiveGatedKVReceiver(
+                    dr,
+                    HiCacheRestoreGatedKVReceiver(dr)
+                    if check_hicache
+                    else dr.kv_receiver,
+                    fence,
+                )
+                for dr in self.queue
+            ]
+        if check_hicache:
+            return [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue]
+        return [dr.kv_receiver for dr in self.queue]
+
     def _poll_with_metadata_gate(self) -> List[int]:
-        pollers = (
-            [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue]
-            if self.scheduler.enable_decode_hicache
-            else [dr.kv_receiver for dr in self.queue]
-        )
         return poll_and_all_reduce(
-            pollers,
+            self._pollers(),
             self.gloo_group,
             decode_reqs=self.queue,
             metadata_buffers=self.metadata_buffers,
@@ -2633,6 +2655,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             self.staging_handler,
             self.gloo_group,
             metadata_buffers=self.metadata_buffers,
+            pollers=self._pollers(),
         )
 
     def _init_staging_handler(self, kv_manager):
@@ -2696,6 +2719,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     except Exception as e:
                         error_message += f" with exception {e}"
                         is_propagated = getattr(e, "is_from_another_rank", False)
+                if decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED:
+                    is_propagated = False
+                    error_message += " (HiCache local restore failed on this rank)"
+                durable_failed = getattr(decode_req, "durable_receive_failed", False)
+                if durable_failed:
+                    is_propagated = False
+                    error_message += " (durable turn attempt is no longer active)"
+                prefix = getattr(decode_req, "prefix_match", None)
+                cached_durable_transfer = (
+                    getattr(decode_req.req, "durable_checkpoint_attempt", None)
+                    is not None
+                    and not durable_failed
+                    and prefix is not None
+                    and prefix.needs_local_restore
+                )
                 self._clean_hicache_prefetch_resources(decode_req)
                 # Mute error message for propagated exceptions to avoid duplicate logging
                 if is_propagated:
@@ -2706,6 +2744,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     decode_req.req,
                     error_message,
                     status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    err_type=PD_CACHE_MISS if cached_durable_transfer else None,
                 )
                 self.scheduler.output_streamer.stream_output(
                     [decode_req.req],

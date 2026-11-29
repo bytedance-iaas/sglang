@@ -6,7 +6,9 @@ from unittest.mock import MagicMock, patch
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
+    DecodeRequest,
     DecodeTransferQueue,
+    HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.fake.conn import FakeKVManager, FakeKVReceiver
@@ -533,6 +535,59 @@ class TestDecodeQueueCleanup(CustomTestCase):
         scheduler.enable_lmcache = False
 
         self.assertFalse(scheduler.is_fully_idle())
+
+
+def _gated_decode_req(poll, restore_status):
+    return DecodeRequest(
+        req=SimpleNamespace(rid="r", bootstrap_room=7, return_logprob=False),
+        kv_receiver=SimpleNamespace(poll=lambda: poll),
+        metadata_buffer_index=3,
+        hicache_restore_status=restore_status,
+    )
+
+
+class TestDecodeHiCacheRestoreGate(CustomTestCase):
+    def test_gate_folds_restore_outcome_into_terminal_poll_only(self):
+        cases = [
+            (KVPoll.Success, HiCacheRestoreResult.READY, KVPoll.Success),
+            (KVPoll.Success, HiCacheRestoreResult.PENDING, KVPoll.Transferring),
+            (KVPoll.Success, HiCacheRestoreResult.FAILED, KVPoll.Failed),
+            (KVPoll.Transferring, HiCacheRestoreResult.FAILED, KVPoll.Transferring),
+            (
+                KVPoll.WaitingForInput,
+                HiCacheRestoreResult.FAILED,
+                KVPoll.WaitingForInput,
+            ),
+            (KVPoll.Failed, HiCacheRestoreResult.PENDING, KVPoll.Failed),
+        ]
+        for poll, status, expected in cases:
+            with self.subTest(poll=poll, status=status):
+                gated = HiCacheRestoreGatedKVReceiver(_gated_decode_req(poll, status))
+                self.assertEqual(gated.poll(), expected)
+
+    def test_transfer_pollers_apply_durable_fence_after_enabled_restore(self):
+        req = _gated_decode_req(KVPoll.Success, HiCacheRestoreResult.PENDING)
+        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
+        queue.queue = [req]
+        queue.scheduler = SimpleNamespace(enable_decode_hicache=False)
+        self.assertIs(queue._pollers()[0], req.kv_receiver)
+
+        queue.scheduler.enable_decode_hicache = True
+        self.assertIsInstance(queue._pollers()[0], HiCacheRestoreGatedKVReceiver)
+
+        queue.durable_fence = MagicMock()
+        queue.durable_fence.poll.return_value = KVPoll.Failed
+        self.assertEqual(queue._pollers()[0].poll(), KVPoll.Transferring)
+        queue.durable_fence.poll.assert_not_called()
+
+        req.hicache_restore_status = HiCacheRestoreResult.READY
+        self.assertEqual(queue._pollers()[0].poll(), KVPoll.Failed)
+        queue.durable_fence.poll.assert_called_once_with(req)
+
+        queue.scheduler.enable_decode_hicache = False
+        req.hicache_restore_status = HiCacheRestoreResult.PENDING
+        self.assertEqual(queue._pollers()[0].poll(), KVPoll.Failed)
+        self.assertEqual(queue.durable_fence.poll.call_count, 2)
 
 
 if __name__ == "__main__":

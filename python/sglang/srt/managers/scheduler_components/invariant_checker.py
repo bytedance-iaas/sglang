@@ -72,6 +72,9 @@ class SchedulerInvariantChecker:
     get_decode_transfer_queue: Callable = field(default=lambda: None)
     count_req_pool_leak_warnings: int = 0
     count_memory_leak_warnings: int = 0
+    get_restore_reservations: Callable[[], Tuple[int, dict[str, int]]] = field(
+        default=lambda: (0, {})
+    )
     recent_busy_msgs: Deque[str] = field(
         default_factory=lambda: deque(maxlen=BUSY_MEM_CHECK_LOG_RING_SIZE)
     )
@@ -300,8 +303,11 @@ class SchedulerInvariantChecker:
 
     def _get_total_uncached_sizes(self) -> Tuple[int, int]:
         """Request-owned rows and cache-owned restore reservations outside the tree."""
-        full_uncached = self.tree_cache.full_transient_size()
-        swa_uncached = self.tree_cache.swa_transient_size()
+        restore_full, restore_windows = self.get_restore_reservations()
+        full_uncached = self.tree_cache.full_transient_size() + restore_full
+        swa_uncached = self.tree_cache.swa_transient_size() + sum(
+            restore_windows.values()
+        )
         for req in self._requests_owning_rows():
             assert req.kv.cache_protected_len % self.page_size == 0
             full_uncached += kv_private_tokens(req.kv, self.page_size)

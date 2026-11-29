@@ -10,6 +10,10 @@ from sglang.kernels.jit.utils import (
     get_jit_cuda_arch,
     is_hip_runtime,
 )
+from sglang.kernels.ops.gemm.small_gemm_bf16 import (
+    can_use_n32k5120_gemm,
+    n32k5120_gemm_bf16,
+)
 from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm, tiny_gemm_bf16
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -50,6 +54,19 @@ def test_tiny_gemm(n, k, num_tokens, out_dtype):
     out = tiny_gemm_bf16(x, w, out_dtype=out_dtype, max_m=MAX_M)
     ref = torch.nn.functional.linear(x, w)
     torch.testing.assert_close(out.float(), ref.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dsv41_weights_projection_is_invariant_in_decode_batches():
+    if not can_use_n32k5120_gemm(32, 5120, 32):
+        pytest.skip("DSV4.1 small GEMM unavailable")
+    torch.manual_seed(0)
+    weight = torch.randn(32, 5120, dtype=torch.bfloat16, device="cuda")
+    rows = torch.randn(32, 5120, dtype=torch.bfloat16, device="cuda")
+    singleton = torch.cat([n32k5120_gemm_bf16(row[None], weight) for row in rows])
+    for size in (2, 8, 32):
+        batched = n32k5120_gemm_bf16(rows[-size:], weight)
+        assert torch.equal(batched, singleton[-size:])
 
 
 if __name__ == "__main__":
