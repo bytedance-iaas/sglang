@@ -12,6 +12,7 @@ import torch.distributed
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -106,6 +107,35 @@ def _pp_exchange_outputs_before_forward(
     return not (cur_batch.forward_mode.is_extend() or cur_batch.is_extend_in_batch)
 
 
+def _pp_build_batch_signature(
+    slot_seq: int, mb_id: int, batch: Optional[ScheduleBatch]
+) -> tuple:
+    """Only compare rank-independent, scheduler-side batch metadata.
+
+    In particular, an empty slot (None) differs from a DP IDLE batch and
+    neither physical KV indices nor rank-local device tensors are included.
+    The output-token count also identifies decode progress when the prefill
+    prefix and extend boundary have not changed.
+    """
+    if batch is None:
+        return (slot_seq, mb_id, -1, ())
+    return (
+        slot_seq,
+        mb_id,
+        int(batch.forward_mode),
+        tuple(
+            (
+                req.rid,
+                getattr(req, "bootstrap_room", None),
+                req.prefix_len,
+                req.extend_end,
+                len(req.output_ids),
+            )
+            for req in batch.reqs
+        ),
+    )
+
+
 @dataclass
 class PPBatchMetadata:
     can_run_cuda_graph: bool
@@ -133,6 +163,7 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_verify_batch_signature_enabled: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -199,6 +230,8 @@ class SchedulerPPMixin:
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                if self._pp_verify_batch_signature_enabled:
+                    self._pp_verify_batch_signature(mb_id, cur_batch)
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
@@ -353,6 +386,8 @@ class SchedulerPPMixin:
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                if self._pp_verify_batch_signature_enabled:
+                    self._pp_verify_batch_signature(mb_id, cur_batch)
                 if cur_batch:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
@@ -678,6 +713,11 @@ class SchedulerPPMixin:
             and get_parallel().pp_size > 1
             and not self.spec_algorithm.is_none()
         )
+        self._pp_verify_batch_signature_enabled = (
+            get_parallel().pp_size > 1 and envs.SGLANG_PP_VERIFY_BATCH_SIGNATURE.get()
+        )
+        self._pp_slot_seq = 0
+        self._pp_sig_send_rounds: deque[List[P2PWork]] = deque()
 
         self.send_req_work = []
         self.send_proxy_work = []
@@ -711,6 +751,83 @@ class SchedulerPPMixin:
         self._pp_capacity_send_work: List[P2PWork] = []
         self._pp_release_verdict_send_work: List[P2PWork] = []
         self._pp_init_stage_capacity()
+
+    def _pp_verify_batch_signature(
+        self: Scheduler, mb_id: int, cur_batch: Optional[ScheduleBatch]
+    ) -> None:
+        """Check every slot (including paused/empty slots) before proxy recv.
+
+        The signature follows a tagged, forward-only PP chain; PP0 never
+        waits on a verdict from a later stage. Each DP shard uses its own
+        attention TP/CP CPU groups to agree whether any local rank diverged.
+        """
+        self._pp_slot_seq += 1
+        local_sig = _pp_build_batch_signature(self._pp_slot_seq, mb_id, cur_batch)
+        # Bound the lifetime of isend buffers without tying adjacent slots
+        # together. This is the same run-ahead window as the PP loop itself.
+        while len(self._pp_sig_send_rounds) >= self.pp_loop_size:
+            self._pp_commit_comm_work(self._pp_sig_send_rounds.popleft())
+
+        parallel = get_parallel()
+        if self.pp_group.is_first_rank:
+            expected_sig = local_sig
+            if parallel.attn_tp_size > 1 or parallel.attn_cp_size > 1:
+                # Establish one PP0 reference even if a non-leader TP/CP
+                # rank itself selected a different batch.
+                is_leader = parallel.attn_tp_rank == parallel.attn_cp_rank == 0
+                (expected_sig,) = attn_cp_tp_broadcast_pyobj(
+                    [local_sig] if is_leader else None
+                )
+            diverged_stage = None
+        else:
+            expected_sig, diverged_stage = self._pp_recv_pyobj_from_prev_stage(
+                tag=P2PTag.PP_BATCH_SIG
+            )
+
+        # The receive already broadcasts the signature within the stage. A
+        # local MAX also makes the error collective *within* that stage, so a
+        # rank that matches cannot enter NCCL while a peer raises.
+        mismatch = torch.tensor(
+            int(expected_sig != local_sig), dtype=torch.int, device="cpu"
+        )
+        if parallel.attn_tp_size > 1:
+            torch.distributed.all_reduce(
+                mismatch,
+                op=torch.distributed.ReduceOp.MAX,
+                group=self.attn_tp_cpu_group,
+            )
+        if parallel.attn_cp_size > 1:
+            torch.distributed.all_reduce(
+                mismatch,
+                op=torch.distributed.ReduceOp.MAX,
+                group=self.attn_cp_cpu_group,
+            )
+        if mismatch.item() and diverged_stage is None:
+            diverged_stage = parallel.pp_rank
+
+        if not self.pp_group.is_last_rank:
+            # Relay PP0's reference and any known divergence before raising;
+            # do not synchronously wait for downstream on the failure path.
+            # A peer may observe transport teardown before the error frame.
+            self._pp_sig_send_rounds.append(
+                self._pp_send_pyobj_to_next_stage(
+                    [expected_sig, diverged_stage],
+                    async_send=True,
+                    tag=P2PTag.PP_BATCH_SIG,
+                )
+            )
+        if diverged_stage is not None:
+            prefetches = getattr(self.tree_cache, "ongoing_prefetch", {})
+            raise RuntimeError(
+                "PP batch selection diverged: "
+                f"pp_rank={parallel.pp_rank} dp_rank={parallel.attn_dp_rank} "
+                f"attn_tp_rank={parallel.attn_tp_rank} "
+                f"attn_cp_rank={parallel.attn_cp_rank} "
+                f"diverged_stage={diverged_stage} slot_seq={self._pp_slot_seq} "
+                f"mb_id={mb_id} expected_sig={expected_sig} local_sig={local_sig} "
+                f"waiting_queue_size={len(self.waiting_queue)} "
+                f"ongoing_prefetch={list(prefetches)[:8]}"
+            )
 
     def _pp_init_stage_capacity(self: Scheduler) -> None:
         """Under unified memory, share the stages' geometry (sized after capture) so

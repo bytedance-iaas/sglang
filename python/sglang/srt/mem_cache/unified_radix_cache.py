@@ -74,6 +74,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PPPrefetchDecision,
+    PPTicketVerdict,
     PrefetchOperation,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
@@ -2937,27 +2938,56 @@ class UnifiedRadixCache(BasePrefixCache):
             is PPPrefetchDecision.TICKETED
         )
 
-    def _pp_prefetch_ready(self, requests: list[CacheRequestHandle]) -> list[bool]:
-        # PP0 decides; one exchange carries every verdict along the pipeline.
-        ready = torch.tensor(
+    def _pp_prefetch_verdicts(
+        self, requests: list[CacheRequestHandle]
+    ) -> list[PPTicketVerdict]:
+        # PP0 decides; the existing MAX exchange carries every verdict along
+        # the pipeline. Followers never evaluate the stop policy or their clocks.
+        verdicts = torch.tensor(
             [
                 int(
-                    self.pp_rank == 0
-                    and self.cache_controller.is_pp_prefetch_ready(request.rid)
+                    self.cache_controller.evaluate_pp_prefetch_verdict(
+                        request.rid,
+                        self.prefetch_stop_policy,
+                        self.prefetch_timeout_base,
+                        self.prefetch_timeout_per_page,
+                    )
                 )
+                if self.pp_rank == 0
+                else int(PPTicketVerdict.PENDING)
                 for request in requests
             ],
             dtype=torch.int,
             device="cpu",
         )
-        self._all_reduce(ready, torch.distributed.ReduceOp.MAX)
-        return [bool(flag) for flag in ready.tolist()]
+        self._all_reduce(verdicts, torch.distributed.ReduceOp.MAX)
+        return [PPTicketVerdict(verdict) for verdict in verdicts.tolist()]
 
     def _check_pp_prefetch_progress(self, request: CacheRequestHandle) -> bool:
-        if not self._pp_prefetch_ready([request])[0]:
+        return self._apply_pp_prefetch_verdict(
+            request, self._pp_prefetch_verdicts([request])[0]
+        )
+
+    def _apply_pp_prefetch_verdict(
+        self, request: CacheRequestHandle, verdict: PPTicketVerdict
+    ) -> bool:
+        if verdict is PPTicketVerdict.PENDING:
             return False
-        self._finish_pp_prefetch(request)
+        if verdict is PPTicketVerdict.READY:
+            self._finish_pp_prefetch(request)
+        else:
+            self._revoke_pp_prefetch_ticket(request)
         return True
+
+    def _revoke_pp_prefetch_ticket(self, request: CacheRequestHandle) -> None:
+        # Do not terminate the rank-local I/O: the workers must still pair
+        # their hit and completion ACKs. Release happens at the final ACK.
+        self.cache_controller.release_pp_prefetch(request.rid, keep_skipped=True)
+        self.storage_prefetch_retries.cancel(request.rid)
+        self.prefetch_loaded_tokens_by_reqid[request] = 0
+        self.prefetch_loaded_storage_start_by_reqid.pop(request, None)
+        # A stop-policy decision says nothing about the storage query's hit
+        # count. Leave the query-outcome counters to _account_prefetch_outcome.
 
     def _finish_pp_prefetch(self, request: CacheRequestHandle) -> None:
         req_id = request.rid
@@ -3002,14 +3032,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True)
     def poll_prefetch_progress(self, requests: list[CacheRequestHandle]) -> None:
-        # Finishing a ticket clears its decision, so classify before the exchange.
+        # Finishing or revoking a ticket clears its TICKETED decision, so
+        # classify before the exchange.
         tickets, others = [], []
         for request in requests:
             (tickets if self._is_pp_ticketed(request) else others).append(request)
         if tickets:
-            for request, ready in zip(tickets, self._pp_prefetch_ready(tickets)):
-                if ready:
-                    self._finish_pp_prefetch(request)
+            for request, verdict in zip(tickets, self._pp_prefetch_verdicts(tickets)):
+                self._apply_pp_prefetch_verdict(request, verdict)
         for request in others:
             self.check_prefetch_progress(request)
 
@@ -4585,9 +4615,33 @@ class UnifiedRadixCache(BasePrefixCache):
         return finish_event.query()
 
     def has_free_load_back_slot(self) -> bool:
-        """Acks are reaped in lockstep, so every rank agrees on this."""
+        """Producer capacity; ACKs are reaped per stage in PP buffer mode."""
         cc = self.cache_controller
         return len(cc.ack_load_queue) < cc.layer_done_counter.num_counters
+
+    def _ensure_local_load_back_slot_for_pp(self) -> None:
+        """Make room for an admitted buffer-mode H2D on this PP stage.
+
+        Buffer-mode ACK counts are synchronized within the stage by
+        _sync_hicache_ready_counts, not across PP. A slower stage can therefore
+        still have a full producer ring when PP0 can admit a load. Retire the
+        oldest submitted ACK locally rather than skip the agreed prefill.
+        """
+        if self.host_memory_mode != "buffer_only" or self.pp_size <= 1:
+            return
+        if self.has_free_load_back_slot():
+            return
+        # loading_check synchronizes the finish event before releasing any
+        # transfer-owned slots. An explicit count avoids a PP-wide sync and
+        # preserves the stage's lockstep ACK retirement.
+        self.loading_check(finish_count=1)
+        if not self.has_free_load_back_slot():
+            cc = self.cache_controller
+            raise RuntimeError(
+                f"HiCache PP load-back producer ring is still full: "
+                f"pp_rank={self.pp_rank} acks={len(cc.ack_load_queue)} "
+                f"counters={cc.layer_done_counter.num_counters}"
+            )
 
     # ---- Query / Inspection APIs ----
     # These APIs exist for compatibility with other RadixTree implementations.

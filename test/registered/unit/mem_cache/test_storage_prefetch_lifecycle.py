@@ -69,6 +69,7 @@ def _staged_fixture(full_match=2):
         empty_match_result=SimpleNamespace(last_device_node=0),
     )
     cache.host_memory_mode = "buffer_only"
+    cache.pp_size = 1
     cache.linker = None
     # The one window slot, by the sub-pool name its hits go by.
     cache.__dict__["_window_slot_sub_pools"] = {ComponentType.SWA: "swa"}

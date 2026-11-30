@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PPPrefetchDecision,
+    PPTicketVerdict,
 )
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -170,6 +171,17 @@ class TestPPPrefetchTicket(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.cache = cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
         cache.pp_rank = 1
+        cache.prefetch_stop_policy = "wait_complete"
+        cache.prefetch_timeout_base = 1.0
+        cache.prefetch_timeout_per_page = 0.25
+        # Nonzero prior query outcomes must survive stop-policy revocations.
+        cache._prefetch_outcome_stats = {
+            "revoked_insufficient": 2,
+            "revoked_full_miss": 1,
+            "l3_demand_requests": 3,
+            "l1l2_miss_tokens": 24,
+            "l3_miss_tokens": 8,
+        }
         cache.tree_core = Mock(enable_storage=True)
         cache.cache_controller = c
         cache._all_reduce = Mock()
@@ -756,7 +768,160 @@ class TestPPPrefetchTicket(unittest.TestCase):
         self.assertTrue(key.is_bigram)
         self.assertFalse(c.is_pp_prefetch_ready("hit"))
 
-    def test_poll_exchanges_readiness_once_for_all_tickets(self):
+    def test_timeout_starts_at_first_blocked_poll_and_retires_on_final_ack(self):
+        c, cache = self.c, self.cache
+        cache.pp_rank = 0
+        cache.prefetch_stop_policy = "timeout"
+        query_outcomes = cache.prefetch_outcome_stats_snapshot()
+        operation = self.submit(
+            pools=[PoolTransfer(PoolName.SWA, host_indices=torch.arange(4))]
+        ).operation
+        state = c.pp_prefetch_states["hit"]
+        handle = state.ticket.handle
+        operation.start_time = 0.0  # A long wait before admission is not charged.
+        self.run_commands()
+        self.assertIs(c.prefetch_buffer.get_nowait(), operation)
+        self.assertIsNone(state.wait_start_time)
+        self.assertFalse(cache.can_poll_prefetch_progress())
+
+        # Two pages, so the blocked-admission budget is 1 + 2 * 0.25 s.
+        for now, done in ((100.0, False), (101.5, False), (101.6, True)):
+            with patch(
+                f"{HybridCacheController.__module__}.time.monotonic", return_value=now
+            ):
+                self.assertEqual(cache.check_prefetch_progress(handle), done)
+            self.assertEqual(state.wait_start_time, 100.0)
+        self.assertEqual(
+            [entry.args[0].tolist() for entry in cache._all_reduce.call_args_list],
+            [[0], [0], [2]],
+        )
+        self.assertTrue(state.release_requested)
+        self.assertFalse(cache._is_pp_ticketed(handle))
+        self.assertEqual(cache.prefetch_loaded_tokens_by_reqid[handle], 0)
+        self.assertEqual(cache.prefetch_outcome_stats_snapshot(), query_outcomes)
+        self.assertTrue(cache.check_prefetch_progress(handle))
+        self.assertEqual(cache._all_reduce.call_count, 3)
+        cache._handle_prefetch_result.assert_not_called()
+        c.mem_pool_host.free.assert_not_called()
+        # Neither a retry while the old read is in flight nor a later retry
+        # may issue a duplicate, unrelayed PP ticket for this request.
+        self.assertFalse(cache.prefetch_from_storage(handle, 0, []))
+        self.sync_acks(PrefetchAck("hit", operation, completed_tokens=4))
+        c.mem_pool_host.free.assert_not_called()
+        self.sync_acks(PrefetchAck("hit", operation, completed_req=True))
+        self.assertEqual(
+            [entry.kwargs["pool"] for entry in c.mem_pool_host.free.call_args_list],
+            [PoolName.KV, PoolName.SWA],
+        )
+        self.assertEqual(c.prefetch_tokens_occupied, 0)
+        self.assertNotIn("hit", c.pp_prefetch_states)
+        self.assertIs(c.pp_prefetch_decisions["hit"], PPPrefetchDecision.SKIPPED)
+        self.assertFalse(cache.prefetch_from_storage(handle, 0, []))
+        self.assertTrue(c.pp_prefetch_command_queue.empty())
+        self.assertFalse(c.release_pp_prefetch("hit"))
+        self.assertNotIn("hit", c.pp_prefetch_decisions)
+        self.assertEqual(cache.prefetch_outcome_stats_snapshot(), query_outcomes)
+
+    def test_best_effort_revokes_pending_ticket_without_waiting_for_worker(self):
+        c, cache = self.c, self.cache
+        cache.pp_rank = 0
+        cache.prefetch_stop_policy = "best_effort"
+        query_outcomes = cache.prefetch_outcome_stats_snapshot()
+        self.submit()
+        state = c.pp_prefetch_states["hit"]
+        handle = state.ticket.handle
+        with patch.object(
+            state.ready_event, "wait", side_effect=AssertionError("waited")
+        ):
+            self.assertTrue(cache.check_prefetch_progress(handle))
+        self.assertTrue(state.release_requested)
+        self.assertIsNone(state.wait_start_time)
+        self.assertFalse(cache._is_pp_ticketed(handle))
+        self.assertEqual(cache._all_reduce.call_args.args[0].tolist(), [2])
+        self.assertEqual(cache.prefetch_outcome_stats_snapshot(), query_outcomes)
+        cache._all_reduce.assert_called_once()
+        c.mem_pool_host.free.assert_not_called()
+        c._storage_hit_query.assert_not_called()
+
+        # The command and its normal ACKs still run, in order, then release.
+        self.run_commands()
+        operation = c.prefetch_buffer.get_nowait()
+        self.sync_acks(PrefetchAck("hit", operation, completed_req=True))
+        self.assertNotIn("hit", c.pp_prefetch_states)
+        self.assertEqual(c.prefetch_tokens_occupied, 0)
+        self.assertEqual(c.mem_pool_host.free.call_count, 1)
+        self.assertEqual(cache.prefetch_outcome_stats_snapshot(), query_outcomes)
+
+    def test_ready_wins_over_the_local_stop_policy(self):
+        c = self.c
+        self.submit()
+        state = c.pp_prefetch_states["hit"]
+        self.assertIs(
+            c.evaluate_pp_prefetch_verdict("hit", "timeout", 1.0, 0.25, now=100.0),
+            PPTicketVerdict.PENDING,
+        )
+        self.assertIs(
+            c.evaluate_pp_prefetch_verdict("hit", "wait_complete", 0.0, 0.0, now=110.0),
+            PPTicketVerdict.PENDING,
+        )
+        state.ready_event.set()
+        for policy in ("timeout", "best_effort", "wait_complete"):
+            with self.subTest(policy=policy):
+                self.assertIs(
+                    c.evaluate_pp_prefetch_verdict("hit", policy, 0.0, 0.0, now=110.0),
+                    PPTicketVerdict.READY,
+                )
+
+    def test_revoke_relay_before_follower_ticket_registration(self):
+        c, cache = self.c, self.cache
+        query_outcomes = cache.prefetch_outcome_stats_snapshot()
+        self.submit(pools=[PoolTransfer(PoolName.SWA, host_indices=torch.arange(4))])
+        ticket = c.pp_prefetch_states.pop("hit").ticket
+        c.storage_config.pp_rank = cache.pp_rank = 1
+        cache.bind_prefetch_ticket("hit")
+        cache.prefetch_stop_policy = "timeout"
+        cache._all_reduce.side_effect = lambda tensor, _: tensor.fill_(2)
+        with patch.object(c, "evaluate_pp_prefetch_verdict") as evaluate:
+            self.assertTrue(cache.check_prefetch_progress(ticket.handle))
+        evaluate.assert_not_called()
+        self.assertIs(c.pp_prefetch_decisions["hit"], PPPrefetchDecision.CANCELLED)
+        self.assertFalse(cache._is_pp_ticketed(ticket.handle))
+        self.assertTrue(cache.check_prefetch_progress(ticket.handle))
+        cache._all_reduce.assert_called_once()
+        self.run_commands(ticket)
+        operation = c.prefetch_buffer.get_nowait()
+        self.sync_acks(PrefetchAck("hit", operation, completed_tokens=4))
+        c.mem_pool_host.free.assert_not_called()
+        self.sync_acks(PrefetchAck("hit", operation, completed_req=True))
+        self.assertEqual(c.prefetch_tokens_occupied, 0)
+        self.assertEqual(c.pp_prefetch_states, {})
+        self.assertEqual(c.pp_prefetch_decisions, {})
+        self.assertEqual(cache.prefetch_outcome_stats_snapshot(), query_outcomes)
+
+    def test_revocation_vote_wins_over_local_ready(self):
+        c, cache = self.c, self.cache
+        cache.pp_rank = 0
+        cache.prefetch_stop_policy = "best_effort"
+        query_outcomes = cache.prefetch_outcome_stats_snapshot()
+        self.submit()
+        self.run_commands()
+        state = c.pp_prefetch_states["hit"]
+        operation = c.prefetch_buffer.get_nowait()
+        self.sync_acks(PrefetchAck("hit", operation, completed_req=True))
+
+        def peer_revoked(tensor, op):
+            self.assertEqual(tensor.tolist(), [PPTicketVerdict.READY])
+            self.assertIs(op, torch.distributed.ReduceOp.MAX)
+            tensor.fill_(PPTicketVerdict.REVOKED)
+
+        cache._all_reduce.side_effect = peer_revoked
+        self.assertTrue(cache.check_prefetch_progress(state.ticket.handle))
+        self.assertNotIn("hit", c.pp_prefetch_states)
+        self.assertEqual(c.prefetch_tokens_occupied, 0)
+        cache._handle_prefetch_result.assert_not_called()
+        self.assertEqual(cache.prefetch_outcome_stats_snapshot(), query_outcomes)
+
+    def test_poll_exchanges_verdicts_once_for_all_tickets(self):
         c, cache = self.c, self.cache
         tickets = [CacheRequestHandle(f"t{i}", 0) for i in range(6)]
         local = CacheRequestHandle("local", 0)
@@ -766,23 +931,34 @@ class TestPPPrefetchTicket(unittest.TestCase):
         cache._finish_pp_prefetch = Mock(
             side_effect=lambda handle: c.pp_prefetch_decisions.pop(handle.rid)
         )
+        cache._revoke_pp_prefetch_ticket = Mock(
+            side_effect=lambda handle: c.pp_prefetch_decisions.pop(handle.rid)
+        )
         cache.check_prefetch_progress = Mock()
         queue = [tickets[0], local, *tickets[1:]]
 
         cache.pp_rank = 0
+        outcomes = {
+            "t2": PPTicketVerdict.READY,
+            "t3": PPTicketVerdict.REVOKED,
+            "t4": PPTicketVerdict.READY,
+        }
         with patch.object(
-            c, "is_pp_prefetch_ready", side_effect={"t2", "t4"}.__contains__
+            c,
+            "evaluate_pp_prefetch_verdict",
+            side_effect=lambda rid, *_: outcomes.get(rid, PPTicketVerdict.PENDING),
         ):
             cache.poll_prefetch_progress(queue)
         cache._all_reduce.assert_called_once()
         ready, op = cache._all_reduce.call_args.args
         self.assertEqual(
-            (ready.tolist(), op), ([0, 0, 1, 0, 1, 0], torch.distributed.ReduceOp.MAX)
+            (ready.tolist(), op), ([0, 0, 1, 2, 1, 0], torch.distributed.ReduceOp.MAX)
         )
         self.assertEqual(
             [call.args[0] for call in cache._finish_pp_prefetch.call_args_list],
             [tickets[2], tickets[4]],
         )
+        cache._revoke_pp_prefetch_ticket.assert_called_once_with(tickets[3])
         # Only the unticketed request takes the local path; finished tickets do not.
         cache.check_prefetch_progress.assert_called_once_with(local)
 
@@ -790,12 +966,19 @@ class TestPPPrefetchTicket(unittest.TestCase):
         cache.pp_rank = 1
         cache._all_reduce.reset_mock()
         cache._finish_pp_prefetch.reset_mock()
-        cache._all_reduce.side_effect = lambda tensor, _: tensor.__setitem__(3, 1)
-        for handle in (tickets[2], tickets[4]):
+        cache._revoke_pp_prefetch_ticket.reset_mock()
+        cache._all_reduce.side_effect = lambda tensor, _: (
+            tensor.__setitem__(3, 1),
+            tensor.__setitem__(4, 2),
+        )
+        for handle in (tickets[2], tickets[3], tickets[4]):
             c.pp_prefetch_decisions[handle.rid] = PPPrefetchDecision.TICKETED
-        cache.poll_prefetch_progress(queue)
+        with patch.object(c, "evaluate_pp_prefetch_verdict") as evaluate:
+            cache.poll_prefetch_progress(queue)
+        evaluate.assert_not_called()
         cache._all_reduce.assert_called_once()
         cache._finish_pp_prefetch.assert_called_once_with(tickets[3])
+        cache._revoke_pp_prefetch_ticket.assert_called_once_with(tickets[4])
 
     def test_allocation_error_preserves_ack_sequence_and_next_ticket(self):
         c = self.c

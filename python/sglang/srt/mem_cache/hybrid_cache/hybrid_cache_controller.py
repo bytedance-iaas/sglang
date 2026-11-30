@@ -7,7 +7,7 @@ import threading
 import time
 from array import array
 from dataclasses import dataclass, field, replace
-from enum import Enum, auto
+from enum import Enum, IntEnum, auto
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
@@ -143,6 +143,14 @@ class PPPrefetchDecision(Enum):
     CANCELLED = auto()  # Cancelled before local ticket registration.
 
 
+class PPTicketVerdict(IntEnum):
+    # Reduced with MAX across PP0's attention ranks, then relayed along PP.
+    # Revocation must win over a concurrent completion on another rank.
+    PENDING = 0
+    READY = 1
+    REVOKED = 2
+
+
 @dataclass
 class PPPrefetchState:
     ticket: PPPrefetchTicket
@@ -150,6 +158,8 @@ class PPPrefetchState:
     release_requested: bool = False
     ready_event: threading.Event = field(default_factory=threading.Event, repr=False)
     consumed: bool = False
+    # Only the PP0 scheduler observes this clock, at the first blocked poll.
+    wait_start_time: Optional[float] = None
 
 
 def _trailing_chain_groups(
@@ -459,7 +469,7 @@ class HybridCacheController(BaseHiCacheController):
     # flush PP0 stops it one relay step before PP1+ processes the same request,
     # and PP1+'s copy exits on PP0's None ticket while PP1+ still ticks its
     # current iteration, where the tick's dead-worker check would raise
-    # falsely. is_pp_prefetch_ready() keeps checking it on the request path.
+    # falsely. evaluate_pp_prefetch_verdict() checks it on the request path.
 
     @staticmethod
     def supports_page_envelope_host(storage_backend: str | None) -> bool:
@@ -1319,7 +1329,9 @@ class HybridCacheController(BaseHiCacheController):
         with self.pp_prefetch_state_lock:
             state = self.pp_prefetch_states.get(rid)
             if state is not None:
-                return PrefetchSubmission(decision=not state.consumed)
+                return PrefetchSubmission(
+                    decision=not (state.consumed or state.release_requested)
+                )
             if rid not in self.pp_prefetch_decisions:
                 return None
             decision = self.pp_prefetch_decisions[rid]
@@ -1468,24 +1480,61 @@ class HybridCacheController(BaseHiCacheController):
                 self.mem_pool_host.free(transfer.host_indices, pool=transfer.name)
                 transfer.host_indices = None
 
-    def is_pp_prefetch_ready(self, rid: str) -> bool:
+    def evaluate_pp_prefetch_verdict(
+        self,
+        rid: str,
+        stop_policy: str,
+        timeout_base: float,
+        timeout_per_page: float,
+        now: Optional[float] = None,
+    ) -> PPTicketVerdict:
+        """Evaluate the ticket at admission on PP0, without waiting for I/O.
+
+        The timeout measures blocked admission time, not time spent in the
+        request or storage command queue. A ready ticket always wins locally;
+        the scheduler agrees the final verdict across ranks.
+        """
         with self.pp_prefetch_state_lock:
             state = self.pp_prefetch_states.get(rid)
-            if state is None or state.consumed:
-                return False
+            if state is None or state.consumed or state.release_requested:
+                return PPTicketVerdict.PENDING
             thread = self.pp_prefetch_command_thread
             if thread is not None and not thread.is_alive():
                 raise RuntimeError(f"PP HiCache ticket thread exited: req={rid}")
-            return state.ready_event.is_set()
+            if state.ready_event.is_set():
+                return PPTicketVerdict.READY
+            if stop_policy == "best_effort":
+                return PPTicketVerdict.REVOKED
+            if stop_policy == "timeout":
+                ts = time.monotonic() if now is None else now
+                if state.wait_start_time is None:
+                    state.wait_start_time = ts
+                else:
+                    num_pages = len(state.ticket.prefetch_key) // self.page_size
+                    if ts - state.wait_start_time > (
+                        timeout_base + num_pages * timeout_per_page
+                    ):
+                        return PPTicketVerdict.REVOKED
+            return PPTicketVerdict.PENDING
+
+    def is_pp_prefetch_ready(self, rid: str) -> bool:
+        return (
+            self.evaluate_pp_prefetch_verdict(rid, "wait_complete", 0, 0)
+            is PPTicketVerdict.READY
+        )
 
     def take_ready_pp_prefetch(self, rid: str) -> Optional[PPPrefetchState]:
         with self.pp_prefetch_state_lock:
             state = self.pp_prefetch_states.get(rid)
-        if state is None or state.consumed:
+        if state is None or state.consumed or state.release_requested:
             return None
         state.ready_event.wait()
         with self.pp_prefetch_state_lock:
-            if self.pp_prefetch_states.get(rid) is not state or state.consumed:
+            if (
+                self.pp_prefetch_states.get(rid) is not state
+                or state.consumed
+                or state.release_requested
+            ):
                 return None
             # Keep the ticket for deduplication until the request finishes.
             state.consumed = True
@@ -1497,8 +1546,13 @@ class HybridCacheController(BaseHiCacheController):
                 self._free_pp_prefetch_state(state)
             return state
 
-    def release_pp_prefetch(self, rid: str) -> bool:
-        """Retire a ticket; free only buffers not handed to buffer mode."""
+    def release_pp_prefetch(self, rid: str, *, keep_skipped: bool = False) -> bool:
+        """Retire a ticket; free only buffers not handed to buffer mode.
+
+        A stop-policy revocation keeps a non-ticketed decision on PP0 until
+        request retirement, just as an initial skip does. Otherwise a retry
+        could issue another ticket after the original request was relayed.
+        """
         with self.pp_prefetch_state_lock:
             decision = self.pp_prefetch_decisions.pop(rid, None)
             state = self.pp_prefetch_states.get(rid)
@@ -1511,6 +1565,8 @@ class HybridCacheController(BaseHiCacheController):
             if state.consumed:
                 self.pp_prefetch_states.pop(rid)
                 return False  # Buffer mode owns any remaining staging buffers.
+            if keep_skipped and self.storage_config.pp_rank == 0:
+                self.pp_prefetch_decisions[rid] = PPPrefetchDecision.SKIPPED
             state.release_requested = True
             if state.ready_event.is_set():
                 self._free_pp_prefetch_state(state)

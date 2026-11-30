@@ -1891,6 +1891,11 @@ class BufferModePipeline:
             plan.mamba_slots,
         ), f"staged load-back budget changed for {req.rid}"
 
+        # All requests admitted in this batch share a single H2D producer
+        # slot. Only wait if the stage's previously submitted ring is full,
+        # before allocating/publishing any of this request's destinations.
+        cache._ensure_local_load_back_slot_for_pp()
+
         splice_base = plan.device_prefix_len
         assert req.prefix_len == splice_base
         prefix_indices = self._cache.prefix_device_indices(req)
