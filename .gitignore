@@ -121,12 +121,18 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
 .venv
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+*.pem
+*.key
+*.p12
+id_rsa
+Thumbs.db
 
 # Spyder project settings
 .spyderproject
@@ -232,6 +238,11 @@ work_dirs/
 Cargo.lock
 !rust/Cargo.lock
 !rust/mem-cache/Cargo.lock
+
+# Root-level build and test products
+build/
+dist/
+*.test
 
 # Generated vision test fixtures (regenerate with: python scripts/generate_vision_golden.py)
 sgl-model-gateway/tests/fixtures/golden/

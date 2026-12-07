@@ -79,6 +79,36 @@ Its core features include:
 - [Frontend Tutorial](https://docs.sglang.io/references/frontend/frontend_tutorial.html)
 - [Contribution Guide](https://docs.sglang.io/developer_guide/contribution_guide.html)
 
+## Repository structure
+
+- `python/`: the Python package, serving runtime, model implementations, and kernels.
+- `rust/`: Rust extensions used by the runtime.
+- `sgl-model-gateway/`: the Rust model gateway and its Python bindings.
+- `test/`: registered CI, unit, integration, and hardware-specific tests.
+- `benchmark/`: benchmark clients and workload definitions.
+- `docs/`: the Mintlify documentation site and cookbook content.
+- `scripts/`: CI, release, profiling, and maintenance utilities.
+
+The repository does not use Git submodules. Optional external kernel projects
+and hardware dependencies are installed by their platform-specific workflows.
+
+## Development commands
+
+The detailed setup and test matrix remains in the
+[Contribution Guide](https://docs.sglang.io/developer_guide/contribution_guide.html).
+The root wrappers make the common entry points discoverable:
+
+```bash
+make bootstrap
+make build
+make lint
+make test
+make verify
+```
+
+Use the platform-specific documentation and CI job for CUDA, ROCm, NPU, XPU,
+MUSA, TPU, or CPU changes. No single local environment covers every backend.
+
 ## Benchmark and Performance
 Learn more in the release blogs: [v0.2 blog](https://lmsys.org/blog/2024-07-25-sglang-llama3/), [v0.3 blog](https://lmsys.org/blog/2024-09-04-sglang-v0-3/), [v0.4 blog](https://lmsys.org/blog/2024-12-04-sglang-v0-4/), [Large-scale expert parallelism](https://lmsys.org/blog/2025-05-05-large-scale-ep/), [GB200 rack-scale parallelism](https://lmsys.org/blog/2025-09-25-gb200-part-2/), [GB300 long context](https://lmsys.org/blog/2026-02-19-gb300-longctx/).
 

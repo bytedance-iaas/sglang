@@ -104,7 +104,7 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       # Supply-chain guard: deny.toml allowlists the dynamo git source but
       # cannot pin a SHA. Bumps to this constant must be a deliberate PR.
-      DYNAMO_TOKENIZERS_EXPECTED_REV: "1efdd4dcb901caeae636131321094090d252c8d6"
+      DYNAMO_EXPECTED_REVISION: "1efdd4dcb901caeae636131321094090d252c8d6"
     steps:
       - uses: actions/checkout@v4
 
@@ -123,16 +123,16 @@ jobs:
           count=0
           while IFS= read -r r; do
             count=$((count + 1))
-            if [ "$r" != "$DYNAMO_TOKENIZERS_EXPECTED_REV" ]; then
+            if [ "$r" != "$DYNAMO_EXPECTED_REVISION" ]; then
               echo "::error::dynamo-* SHA pin mismatch in experimental/sgl-router/Cargo.toml"
-              echo "  expected: $DYNAMO_TOKENIZERS_EXPECTED_REV"
+              echo "  expected: $DYNAMO_EXPECTED_REVISION"
               echo "  actual:   $r"
               echo "All revs found:"
               echo "$revs" | sed 's/^/  /'
               exit 1
             fi
           done <<< "$revs"
-          echo "dynamo-* SHA pin OK: $count entries all at $DYNAMO_TOKENIZERS_EXPECTED_REV"
+          echo "dynamo-* SHA pin OK: $count entries all at $DYNAMO_EXPECTED_REVISION"
 
       # sccache install is best-effort: the GitHub release CDN intermittently
       # returns 5xx and the action's built-in retry is shallow. If it fails,
