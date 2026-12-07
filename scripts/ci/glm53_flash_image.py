@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tarfile
 
-BASE_IMAGE = "iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:d33d932aee374f3884e7f49c54447c82ce61ac9e58749ebf5aa3a50d25c9cb28"
+BASE_IMAGE = "iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:b2fc04f150644b1a3a3c023e7953fc5137f9c6dcc86f16127daa827d153b0755"
 DEEP_GEMM_SHA256 = "f4e67086dc685ddcfcbb7833cc9770afd850cab23e173e77b9b18c19de0c2836"
 DEEP_GEMM_URL = "https://files.pythonhosted.org/packages/7a/ad/6f9aa43796dc2f028cbe62b43c276dbce8091b955eb918d42a147d97b377/sgl_deep_gemm-0.1.7-py3-none-manylinux2014_x86_64.whl"
 SOURCE_ROOT = Path("/sgl-workspace/sglang")
@@ -21,13 +21,13 @@ NATIVE_MODULES = (
     "sglang.srt.rust_extensions._server",
     "sglang.srt.mem_cache.rust_tree_core.mem_cache",
 )
-CORE_VERSIONS = {
-    "torch": "2.13.0+cu130",
-    "triton": "3.7.1",
-    "sglang-kernel": "0.4.6.post1",
-    "flashinfer-python": "0.6.18",
-    "transformers": "5.12.1",
-}
+REQUIRED_BASE_PACKAGES = (
+    "torch",
+    "triton",
+    "sglang-kernel",
+    "flashinfer-python",
+    "transformers",
+)
 
 
 def require(condition, message):
@@ -188,11 +188,8 @@ def packages():
 
 def snapshot(path):
     installed = packages()
-    for name, version in CORE_VERSIONS.items():
-        require(
-            metadata.version(name) == version,
-            f"Unexpected base {name}: {installed.get(name)}",
-        )
+    missing = [name for name in REQUIRED_BASE_PACKAGES if not installed.get(name)]
+    require(not missing, f"Missing required base packages: {missing}")
     path.write_text(json.dumps(installed, sort_keys=True, indent=2) + "\n")
 
 

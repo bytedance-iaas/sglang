@@ -1,4 +1,4 @@
-FROM iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:d33d932aee374f3884e7f49c54447c82ce61ac9e58749ebf5aa3a50d25c9cb28 AS builder
+FROM iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:b2fc04f150644b1a3a3c023e7953fc5137f9c6dcc86f16127daa827d153b0755 AS builder
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG SOURCE_COMMIT
 ARG BUILD_JOBS=8
@@ -26,7 +26,7 @@ RUN timeout 3600 env SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0.dev0+glm53.${SOURCE_C
       python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir /tmp/output ./python && \
     rm -rf rust/target rust/sglang-radix-tree/target python/build /root/.cargo/registry /root/.cache/pip
 
-FROM iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:d33d932aee374f3884e7f49c54447c82ce61ac9e58749ebf5aa3a50d25c9cb28
+FROM iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:b2fc04f150644b1a3a3c023e7953fc5137f9c6dcc86f16127daa827d153b0755
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG SOURCE_COMMIT
 ARG SOURCE_TREE
@@ -59,7 +59,7 @@ LABEL org.opencontainers.image.source="https://github.com/bytedance-iaas/sglang"
       ai.sglang.build.commit="${SOURCE_COMMIT}" \
       ai.sglang.build.tree="${SOURCE_TREE}" \
       ai.sglang.build.source-manifest-sha256="${SOURCE_MANIFEST_SHA256}" \
-      ai.sglang.build.base-image="iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:d33d932aee374f3884e7f49c54447c82ce61ac9e58749ebf5aa3a50d25c9cb28" \
+      ai.sglang.build.base-image="iaas-gpu-cn-beijing.cr.volces.com/serving/sglang@sha256:b2fc04f150644b1a3a3c023e7953fc5137f9c6dcc86f16127daa827d153b0755" \
       ai.sglang.build.deep-gemm-wheel-sha256="f4e67086dc685ddcfcbb7833cc9770afd850cab23e173e77b9b18c19de0c2836" \
       ai.sglang.source.delivery="image-baked-no-runtime-install" \
       ai.sglang.image.tag="${IMAGE_TAG}"
