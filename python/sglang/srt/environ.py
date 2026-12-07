@@ -1046,6 +1046,10 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # Opt-in SM90 per-token/per-channel FP8 copies for selected BF16
+    # GLM-5.3-Flash KDA projections. Comma-separated module names; empty keeps
+    # the exact BF16 path and allocates no auxiliary weights.
+    SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
@@ -1340,6 +1344,11 @@ class Envs:
     # keep long queries native while routing small cache-hit residuals back to
     # the existing TileLang path.
     SGLANG_EXPERIMENTAL_DSA_KPOOL_FLASHMLA_V32_MIN_QUERY_ROWS = EnvInt(0)
+    # Opt-in GLM-5.3 prefill path for CP2/attention-TP2. Exchange token rows
+    # for full query heads before native FlashMLA V32, then invert the exchange
+    # before the existing head-sharded consumer. Off by default while the H20
+    # component and service gates are evaluated.
+    SGLANG_EXPERIMENTAL_DSA_ATTN_TP_ROW_HEAD_EXCHANGE = EnvBool(False)
     SGLANG_EXPERIMENTAL_DSA_KPOOL_MTP_QUERY6 = EnvBool(False)
     SGLANG_EXPERIMENTAL_DSA_KPOOL_FUSED_SENTINEL_PAD = EnvBool(False)
 
