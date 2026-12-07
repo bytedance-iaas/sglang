@@ -1,0 +1,40 @@
+schema_version: 1
+profile_id: bytedance-iaas-sglang
+selection:
+  strategy: inherit
+checks:
+  - id: L2-DESIGN-OWNER-001
+    description: Preserve expertise-based upstream CODEOWNERS instead of assigning a synthetic catch-all owner.
+    criteria:
+      - id: C2
+        skip: true
+  - id: L2-DESIGN-API-001
+    description: Keep API governance while excluding OpenAPI-specific CI and tooling from a handler/protobuf contract model.
+    criteria:
+      - id: C2
+        skip: true
+      - id: C3
+        skip: true
+  - id: L2-CODE-ENV-002
+    description: Hardware backends require separate platform environments rather than one universal bootstrap command.
+    criteria:
+      - id: C2
+        skip: true
+  - id: L2-CODE-STATIC-001
+    description: Repository-wide pre-commit is authoritative; an auxiliary Go module must not switch the detector to Go-only lint semantics.
+    criteria:
+      - id: C2
+        skip: true
+  - id: L2-TEST-EFFECT-003
+    description: The serving runtime is Python and Rust, so the Go-specific authoring criterion is inapplicable.
+    criteria:
+      - id: C1
+        skip: true
+  - id: L2-RELEASE-AUTO-002
+    description: Component-specific generators do not represent one truthful repository-wide release-note automation path.
+    skip: true
+  - id: L2-OPS-OBS-001
+    description: Production retention is controlled by downstream operators, while source-level logging rules remain applicable.
+    criteria:
+      - id: C1
+        skip: true
