@@ -2877,6 +2877,14 @@ def require_mlp_tp_gather(*, moe_a2a_backend=None):
             # reuse this flag's DP-sync bookkeeping (uniform global_num_tokens +
             # max-based graph bucket). See #30432 re: the misleading flag name.
             return True
+        elif (
+            moe_a2a_backend.is_megamoe()
+            and os.getenv("THETA_IAAS_SM90") == "1"
+            and envs.SGLANG_RAGGED_VERIFY_MODE.get() == "compact"
+        ):
+            # Keep the complete DP counts for compact graph selection, including
+            # idle EP ranks. The routed activations remain local until MegaMoE.
+            return True
         elif moe_a2a_backend.is_flashinfer_megamoe():
             # MegaMoE's capacity profiles require the same decode graph
             # bucket on every EP rank. As for FlashInfer A2A above, this only

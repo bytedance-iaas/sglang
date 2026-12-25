@@ -303,6 +303,14 @@ class DSparkVerifyPlanner:
             ).hexdigest(),
             "capture_grid": grid,
         }
+        iaas_compact = (
+            self._pd_compact
+            and os.getenv("THETA_IAAS_SM90") == "1"
+            and get_exec().moe.moe_a2a_backend == "megamoe"
+        )
+        if iaas_compact:
+            sig_payload["iaas_ep"] = get_parallel().moe_ep_size
+            sig_payload["verify_all"] = self.is_verify_all
         signature = msgspec.json.encode(sig_payload)
         # Static ranks do not join a new collective. A missing participant
         # (e.g. one static process) times out here instead of wedging capture.
@@ -327,6 +335,14 @@ class DSparkVerifyPlanner:
             raise ValueError(
                 f"Inconsistent DSpark tier configuration by DP rank: {signatures}"
             )
+        if iaas_compact:
+            # Verify after rendezvous so no rank enters a collective alone.
+            if (not self._dp_tier_gather_enabled or self.is_verify_all
+                    or not grid or get_parallel().moe_ep_size != 8):
+                raise ValueError("IAAS compact requires shared tiers, profiled SPS, graphs and EP8")
+            logger.info("IAAS_COMPACT strategy=%s gather=%s align=%s width=%d tiers=%s",
+                        sig_payload["policy"], self._dp_tier_gather_enabled,
+                        self._align_verify_tokens_to_graph_tier, width, grid)
         if self._complex_dp_tier and sizes:
             for bs in range(max(sizes) + 1):
                 for tier in grid:

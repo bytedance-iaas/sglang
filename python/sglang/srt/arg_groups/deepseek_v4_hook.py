@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.engram_config import (
 )
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    iaas_sm90_dspark_compact,
     model_config_of,
     reject_dp_size_under_context_parallel,
     resolved_view,
@@ -460,12 +461,15 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and cfg.attn_cp_size == cfg.dcp_size == cfg.pp_size == 1
             and not cfg.disable_overlap_schedule
             and cfg.enable_dp_lm_head
-            and cfg.moe_a2a_backend == "none"
+            and (
+                cfg.moe_a2a_backend == "none"
+                or iaas_sm90_dspark_compact(server_args, cfg, mode)
+            )
         ):
             raise ValueError(
                 "DeepSeek-V4.1 DSpark PD ragged verify requires CUDA Mooncake "
                 "decode with attention DP, attention TP=CP=DCP=PP=1, overlap, "
-                "--enable-dp-lm-head and MoE A2A none. Prefill requires static verify."
+                "--enable-dp-lm-head and MoE A2A none or IAAS SM90 compact. Prefill requires static verify."
             )
         if (
             cfg.disaggregation_transfer_backend

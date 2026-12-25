@@ -12,6 +12,7 @@ from sglang.srt.arg_groups.choices import (
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     dspark_dp_a2a_backends,
+    iaas_sm90_dspark_compact,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -859,7 +860,11 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 read_ragged_verify_mode,
             )
 
-            if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            ragged_mode = read_ragged_verify_mode()
+            if ragged_mode is not RaggedVerifyMode.STATIC and not (
+                iaas_sm90_dspark_compact(server_args, cfg, ragged_mode)
+                and not envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
+            ):
                 raise ValueError(
                     "DSpark DP MoE or prefill coordination requires "
                     "SGLANG_RAGGED_VERIFY_MODE=static."

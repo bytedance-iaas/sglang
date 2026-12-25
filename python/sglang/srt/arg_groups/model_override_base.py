@@ -5,6 +5,7 @@ creating a dependency back to ``overrides.py``.
 """
 
 import logging
+import os
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from sglang.srt.platforms import current_platform
@@ -69,6 +70,26 @@ def register_dspark_dp_a2a_backends(
     architecture: str, backends: Tuple[str, ...]
 ) -> None:
     _DSPARK_DP_A2A_BACKENDS[architecture] = backends
+
+
+def iaas_sm90_dspark_compact(server_args, cfg, mode) -> bool:
+    """Allow only the single-node V4.1 deployment that uses the IAAS adapter."""
+    return (
+        os.getenv("THETA_IAAS_SM90") == "1"
+        and mode.value == "compact"
+        and cfg.moe_a2a_backend == "megamoe"
+        and cfg.speculative_moe_a2a_backend in (None, "megamoe")
+        and str(cfg.speculative_algorithm).upper() == "DSPARK"
+        and cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_transfer_backend == "mooncake"
+        and cfg.nnodes == cfg.pp_size == cfg.attn_cp_size == cfg.dcp_size == 1
+        and cfg.ep_size == cfg.tp_size == cfg.attn_dp_size == 8
+        and cfg.enable_dp_lm_head
+        and not cfg.disable_overlap_schedule
+        and get_platform().is_cuda
+        and get_platform().is_sm90
+        and model_config_of(server_args).hf_config.model_type == "deepseek_v41"
+    )
 
 
 def dspark_dp_a2a_backends(architecture: str) -> Tuple[str, ...]:
