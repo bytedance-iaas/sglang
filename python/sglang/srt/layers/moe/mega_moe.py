@@ -232,7 +232,13 @@ def _destroy_mega_moe_localizer() -> None:
         )
 
 
+_iaas_enabled = os.environ.get("THETA_IAAS_SM90") == "1"
+_iaas_seen = set()
+
+
 def is_mega_moe_experts_ready(experts) -> bool:
+    if _iaas_enabled:
+        return hasattr(experts, "_iaas") and experts._iaas.ready
     if not experts._mega_moe_weights_built:
         return False
     if _device_sm == 90:
@@ -252,6 +258,8 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
     if not moe.moe_a2a_backend.is_megamoe():
         return False
     if not is_mega_moe_experts_ready(moe.experts):
+        if _iaas_enabled:
+            raise RuntimeError("IAAS required but weights were not prepared")
         return False
     if get_is_capture_mode():
         return True
@@ -348,6 +356,8 @@ def forward_mega_moe(
 
 
 def _mega_moe_buffer(moe: DeepseekV2MoE):
+    if _iaas_enabled:
+        return moe.experts._iaas.buffer
     from sglang.srt.runtime_context import get_parallel
 
     return _get_mega_moe_symm_buffer(
@@ -467,7 +477,7 @@ def _run_mega_routed(
     buf = _mega_moe_buffer(moe)
 
     routing = None
-    if should_use_mega_gate(moe, hidden_states, forward_batch):
+    if not _iaas_enabled and should_use_mega_gate(moe, hidden_states, forward_batch):
         import deep_gemm
 
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
@@ -580,6 +590,35 @@ def run_mega_routed_experts(
     min_reserved_num_sms: int = 0,
     combine_epilogue=None,
 ) -> torch.Tensor:
+    if _iaas_enabled:
+        from types import SimpleNamespace
+
+        adapter = experts._iaas
+        if num_shared_experts or routing_in_buffer or combine_epilogue or eplb_load_row is not None:
+            raise RuntimeError("Unexpected fused epilogue or dispatch for IAAS")
+        if topk_ids is None and not num_tokens:
+            topk_ids = hidden_states.new_empty((0, top_k), dtype=torch.int32)
+            topk_weights = hidden_states.new_empty((0, top_k), dtype=torch.float32)
+        if hidden_states.shape != (num_tokens, hidden_size):
+            raise ValueError("IAAS: incompatible hidden_states")
+        # TopK already exists in this fork. Preserve its scaling convention.
+        if routed_scaling_factor != 1.0 and routed_scaling_factor != adapter.config.routed_scaling_factor:
+            topk_weights = topk_weights.float() * routed_scaling_factor
+            routed_scaling_factor = 1.0
+        view = SimpleNamespace(
+            should_fuse_routed_scaling_factor_in_topk=(routed_scaling_factor == 1.0),
+            mega_l1_weights=experts.mega_l1_weights, mega_l2_weights=experts.mega_l2_weights,
+        )
+        result = adapter.forward(view, hidden_states, SimpleNamespace(
+            topk_ids=topk_ids, topk_weights=topk_weights))
+        key = (experts.num_experts, top_k, bool(get_is_capture_mode()))
+        if key not in _iaas_seen:
+            _iaas_seen.add(key)
+            logger.info("IAAS_RUN op=%s EP=%s transport=%s E=%d topk=%d capture=%s rows=%d scale=%s clamp=%s",
+                        adapter.kernels.fp8_fp4_mega_moe.__name__, experts.moe_ep_size,
+                        adapter.transport, *key, num_tokens, routed_scaling_factor, activation_clamp)
+        return result
+
     # Rows are this rank's tokens; the returned rows are fully combined.
     # min_reserved_num_sms: SMs to leave for kernels the caller overlaps on another stream.
     import deep_gemm
@@ -808,6 +847,23 @@ def _mega_moe_sf_as_fp32(sf: torch.Tensor) -> torch.Tensor:
 
 
 def build_mega_moe_experts_weights(experts) -> None:
+    if _iaas_enabled:
+        from iaas_kernels.integrations.sglang_moe import SM90MegaMoE
+
+        if hasattr(experts, "_iaas"):
+            return
+        if _device_sm != 90 or experts.moe_ep_size != 8:
+            raise RuntimeError("IAAS requires SM90 and EP8 in this experiment")
+        method = experts.quant_method
+        previous = getattr(method, "fuse_routed_scaling_factor_in_topk", False)
+        adapter = SM90MegaMoE(experts, transport="nvlink")
+        method.fuse_routed_scaling_factor_in_topk = previous
+        assert adapter.fp4
+        adapter.prepare_weights(experts)
+        experts._iaas = adapter
+        experts._mega_moe_weights_localized = True
+        return
+
     if _use_amd_flydsl_mega_moe(get_moe_a2a_backend()):
         from sglang.srt.layers.moe.mega_moe_flydsl import (
             build_mega_moe_experts_weights as build_flydsl_mega_moe_weights,
