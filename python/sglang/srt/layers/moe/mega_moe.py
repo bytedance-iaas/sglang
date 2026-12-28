@@ -235,6 +235,11 @@ def _destroy_mega_moe_localizer() -> None:
 
 _iaas_enabled = os.environ.get("THETA_IAAS_SM90") == "1"
 _iaas_seen = set()
+_ptv3_shared_prefill = (
+    _iaas_enabled
+    and _ptv3_fit_prefill
+    and os.getenv("THETA_PTV3_PREFILL_SHARED", "1") == "1"
+)
 
 
 def is_mega_moe_experts_ready(experts) -> bool:
@@ -295,6 +300,59 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
     )
 
 
+def _ptv3_shared_inputs(moe, x, forward_batch):
+    """Local FP8 expert, outside the EPLB slots. Only full CP8 R4 chunks."""
+    if not _ptv3_shared_prefill or get_is_capture_mode():
+        return None
+    meta = getattr(forward_batch, "attn_cp_metadata", None)
+    rows = getattr(meta, "per_rank_actual_token", None)
+    if rows is None or tuple(rows) != (4096,) * 8 or x.shape != (4096, 5120):
+        return None
+    adapter = moe.experts._iaas
+    if (
+        not adapter.ptv3
+        or adapter.buffer.num_experts != 416
+        or adapter.config.swiglu_limit != 10.0
+        or moe.num_fused_shared_experts
+        or moe.n_shared_experts != 1
+        or moe.mega_shared_l1_weights is not None
+        or not moe.shared_experts_is_fp8
+        or tuple(moe.shared_experts_weight_block_size or ()) != (32, 32)
+        or x.dtype != torch.bfloat16
+    ):
+        return None
+    from iaas_kernels.mega_moe import PTV3PrefillShared
+    from sglang.kernels.ops.quantization.fp8_block32_act_quant import (
+        block32_act_quant_ue8m0_mn_major,
+    )
+
+    # Cache static checkpoint weights, never per-request activations. A new
+    # projection object or storage invalidates the packed pairs.
+    mlp = moe.shared_experts
+    gate, down = mlp.gate_up_proj, mlp.down_proj
+    tensors = (gate.weight, gate.weight_scale_inv, down.weight, down.weight_scale_inv)
+    key = tuple(t.data_ptr() for t in tensors)
+    cached = getattr(adapter, "_prefill_shared", None)
+    if cached is None or cached[0] != key:
+        if any(
+            w.dtype != torch.float8_e4m3fn
+            or sf.dtype != torch.float32
+            or w.shape != (n, k)
+            or sf.shape != (n // 32, k // 32)
+            for w, sf, n, k in (
+                (*tensors[:2], 4608, 5120),
+                (*tensors[2:], 5120, 2304),
+            )
+        ):
+            return None
+        weights = PTV3PrefillShared(tensors[:2], tensors[2:])
+        ready = torch.cuda.Event()
+        ready.record()
+        cached = adapter._prefill_shared = (key, weights, ready)
+    torch.cuda.current_stream().wait_event(cached[2])
+    return cached[1].inputs(*block32_act_quant_ue8m0_mn_major(x))
+
+
 def forward_mega_moe(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
@@ -311,7 +369,8 @@ def forward_mega_moe(
         )
 
     num_tokens = hidden_states.shape[0]
-    fused_shared = moe.mega_shared_l1_weights is not None
+    local_shared = _ptv3_shared_inputs(moe, hidden_states, forward_batch)
+    fused_shared = moe.mega_shared_l1_weights is not None or local_shared is not None
     fork_mega_moe = (
         moe.alt_stream is not None
         and not fused_shared
@@ -346,6 +405,7 @@ def forward_mega_moe(
             input_ids_global,
             num_tokens,
             eplb_load_row=eplb_load_row,
+            ptv3_shared=local_shared,
         )
 
     if fork_mega_moe:
@@ -473,6 +533,7 @@ def _run_mega_routed(
     input_ids_global: Optional[torch.Tensor],
     num_tokens: int,
     eplb_load_row: Optional[torch.Tensor] = None,
+    ptv3_shared=None,
 ) -> torch.Tensor:
     hidden_size = moe.config.hidden_size
     buf = _mega_moe_buffer(moe)
@@ -545,6 +606,7 @@ def _run_mega_routed(
         forward_batch=forward_batch,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        ptv3_shared=ptv3_shared,
     )
 
 
@@ -592,6 +654,7 @@ def run_mega_routed_experts(
     min_reserved_num_sms: int = 0,
     combine_epilogue=None,
     forward_batch: Optional[ForwardBatch] = None,
+    ptv3_shared=None,
 ) -> torch.Tensor:
     if _iaas_enabled:
         from types import SimpleNamespace
@@ -617,6 +680,7 @@ def run_mega_routed_experts(
             # All ranks see the same CP metadata, including compact late tails.
             meta = getattr(forward_batch, "attn_cp_metadata", None)
             topk.ptv3_cp_rows = getattr(meta, "per_rank_actual_token", None)
+        topk.ptv3_prefill_shared = ptv3_shared
         result = adapter.forward(view, hidden_states, topk)
         key = (experts.num_experts, top_k, bool(get_is_capture_mode()))
         if key not in _iaas_seen:
