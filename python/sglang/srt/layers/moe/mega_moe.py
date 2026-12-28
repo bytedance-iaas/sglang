@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_ptv3_fit_prefill = os.getenv("THETA_PTV3_EPLB_ROLE") == "prefill"
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
@@ -541,6 +542,7 @@ def _run_mega_routed(
         shared_l1_weights=moe.mega_shared_l1_weights,
         shared_l2_weights=moe.mega_shared_l2_weights,
         routing_in_buffer=routing is not None and routing.in_buffer,
+        forward_batch=forward_batch,
         buf=buf,
         eplb_load_row=eplb_load_row,
     )
@@ -589,6 +591,7 @@ def run_mega_routed_experts(
     eplb_load_row: Optional[torch.Tensor] = None,
     min_reserved_num_sms: int = 0,
     combine_epilogue=None,
+    forward_batch: Optional[ForwardBatch] = None,
 ) -> torch.Tensor:
     if _iaas_enabled:
         from types import SimpleNamespace
@@ -609,8 +612,12 @@ def run_mega_routed_experts(
             should_fuse_routed_scaling_factor_in_topk=(routed_scaling_factor == 1.0),
             mega_l1_weights=experts.mega_l1_weights, mega_l2_weights=experts.mega_l2_weights,
         )
-        result = adapter.forward(view, hidden_states, SimpleNamespace(
-            topk_ids=topk_ids, topk_weights=topk_weights))
+        topk = SimpleNamespace(topk_ids=topk_ids, topk_weights=topk_weights)
+        if _ptv3_fit_prefill and not get_is_capture_mode():
+            # All ranks see the same CP metadata, including compact late tails.
+            meta = getattr(forward_batch, "attn_cp_metadata", None)
+            topk.ptv3_cp_rows = getattr(meta, "per_rank_actual_token", None)
+        result = adapter.forward(view, hidden_states, topk)
         key = (experts.num_experts, top_k, bool(get_is_capture_mode()))
         if key not in _iaas_seen:
             _iaas_seen.add(key)
