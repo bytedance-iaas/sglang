@@ -988,7 +988,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             return batch_output
-        result = self._forward_draft_step(batch, on_publish, pp_proxy_tensors)
+        # A single hook per DP-synchronized round, outside the captured graph.
+        if os.environ.get("THETA_PTV3_EPLB") == "1":
+            from iaas_kernels.integrations import ptv3_eplb
+
+            ptv3_eplb.start_step()
+            result = self._forward_draft_step(batch, on_publish, pp_proxy_tensors)
+            ptv3_eplb.finish_step()
+        else:
+            result = self._forward_draft_step(batch, on_publish, pp_proxy_tensors)
         if is_war_barrier_enabled():
             # The draft phases read shared buffers after the target's own event.
             read_done = torch.get_device_module(self.device).Event()
