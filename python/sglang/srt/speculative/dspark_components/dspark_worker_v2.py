@@ -992,7 +992,10 @@ class DSparkWorkerV2(BaseSpecWorker):
         if os.environ.get("THETA_PTV3_EPLB") == "1":
             from iaas_kernels.integrations import ptv3_eplb
 
-            ptv3_eplb.start_step()
+            if self._is_pd_prefill:
+                ptv3_eplb.start_step(prefill=True)
+            else:
+                ptv3_eplb.start_step()
             result = self._forward_draft_step(batch, on_publish, pp_proxy_tensors)
             ptv3_eplb.finish_step()
         else:

@@ -617,6 +617,14 @@ def run_mega_routed_experts(
             logger.info("IAAS_RUN op=%s EP=%s transport=%s E=%d topk=%d capture=%s rows=%d scale=%s clamp=%s",
                         adapter.kernels.fp8_fp4_mega_moe.__name__, experts.moe_ep_size,
                         adapter.transport, *key, num_tokens, routed_scaling_factor, activation_clamp)
+        if os.getenv("THETA_PTV3_EPLB_ROLE") == "prefill" and num_tokens >= 512:
+            # Log each distinct large CP shape once per rank, never touch GPU data.
+            shape_key = ("prefill", experts.num_experts, num_tokens)
+            if shape_key not in _iaas_seen:
+                _iaas_seen.add(shape_key)
+                logger.info("PTV3_CP E=%d physical=%d rows=%d capacity=%d active=%s",
+                            experts.num_experts, adapter.buffer.num_experts,
+                            num_tokens, adapter.capacity, adapter.lb_route is not None)
         return result
 
     # Rows are this rank's tokens; the returned rows are fully combined.
