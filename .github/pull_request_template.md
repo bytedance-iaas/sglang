@@ -4,9 +4,13 @@
 
 <!-- Describe the purpose and goals of this pull request. -->
 
-## Modifications
+## Modifications and scope (变更范围)
 
-<!-- Detail the changes made in this pull request. -->
+<!-- Describe changes in behavior, affected components and backends, non-goals, and known gaps. -->
+
+## Validation (验证)
+
+<!-- List the commands, results, and CI links. Note which backends or scenarios still need validation. Leave the accuracy and speed sections below for changes that affect them. -->
 
 ## Accuracy Tests
 

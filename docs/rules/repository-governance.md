@@ -46,3 +46,44 @@ request and trace identifiers so distributed failures remain correlatable.
 
 Retention, export, and audit storage are deployment responsibilities. The
 library repository does not claim a downstream operator's retention period.
+
+
+## Issue triage and code review
+
+An issue accepted for work should include a triage owner, a target date (DDL),
+and an up-to-date state. The owner records the affected component, a runnable
+reproduction or acceptance condition, and links the implementing PR. Update the
+state as it moves through triage, implementation, and verification. Use the
+existing GitHub issue templates for the initial report.
+
+Use the [maintainer guide](../../.github/MAINTAINER.md) to route code review.
+Block a PR on reproducible correctness issues, incompatible API or model
+behavior, exposed credentials, and missing required validation for changed
+backends. Cite the affected file or test, expected behavior, and a way to
+verify the proposed fix. Mark style suggestions as non-blocking. Resolve
+blocking findings with evidence before merge.
+
+## Dependency admission
+
+A new dependency or version bump needs a reason and an owner. Check its
+license, supported Python and accelerator versions, compatibility with the
+existing build matrix, and how it will be removed or rolled back. For a
+runtime service dependency, document the timeout and failure behavior, then
+test startup and request handling when the dependency is unavailable. Run the
+applicable build and backend CI before merging.
+
+## Release gate and open source packages
+
+Before cutting a release tag, resolve release-blocking defects and record the
+selected source revision, supported backends, relevant CI and smoke results,
+and the last known good release. Keep unverified variants out of that release.
+Use the relevant artifact workflow and check that version, architecture and
+artifact provenance match the source revision.
+
+The [upstream PyPI workflow](../../.github/workflows/release-pypi.yml) is gated
+to the upstream repository. This fork publishes its applicable images through
+the [fork image workflow](../../.github/workflows/bytedance-release-docker.yml)
+subject to its repository and version conditions. Review release notes,
+packages and images for credentials, local paths and private artifacts before
+publishing. A maintainer with access to the applicable release workflow
+records the publish decision and the rollback artifact.
