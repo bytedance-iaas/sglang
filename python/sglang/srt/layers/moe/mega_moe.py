@@ -301,12 +301,16 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
 
 
 def _ptv3_shared_inputs(moe, x, forward_batch):
-    """Local FP8 expert, outside the EPLB slots. Only full CP8 R4 chunks."""
+    """Local FP8 expert, outside the EPLB slots. Uniform CP8 R4 shards only."""
     if not _ptv3_shared_prefill or get_is_capture_mode():
         return None
     meta = getattr(forward_batch, "attn_cp_metadata", None)
     rows = getattr(meta, "per_rank_actual_token", None)
-    if rows is None or tuple(rows) != (4096,) * 8 or x.shape != (4096, 5120):
+    # Use physical CP rows, including aligned padding. Ragged and empty
+    # shards retain the separate shared path on every rank.
+    m = x.shape[0]
+    if (rows is None or not 1 <= m <= 8192 or tuple(rows) != (m,) * 8
+            or x.shape != (m, 5120) or not x.is_contiguous()):
         return None
     adapter = moe.experts._iaas
     if (
@@ -693,9 +697,9 @@ def run_mega_routed_experts(
             shape_key = ("prefill", experts.num_experts, num_tokens)
             if shape_key not in _iaas_seen:
                 _iaas_seen.add(shape_key)
-                logger.info("PTV3_CP E=%d physical=%d rows=%d capacity=%d active=%s",
+                logger.info("PTV3_CP E=%d physical=%d rows=%d capacity=%d active=%s shared=%s",
                             experts.num_experts, adapter.buffer.num_experts,
-                            num_tokens, adapter.capacity, adapter.lb_route is not None)
+                            num_tokens, adapter.capacity, adapter.lb_route is not None, ptv3_shared is not None)
         return result
 
     # Rows are this rank's tokens; the returned rows are fully combined.
