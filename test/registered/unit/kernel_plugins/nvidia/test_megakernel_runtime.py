@@ -705,6 +705,7 @@ class TestDSparkWorkerRuntime(CustomTestCase):
         )
 
         worker = object.__new__(DSparkWorkerV2)
+        worker.device = "cpu"
         worker._hosts_draft = True
         worker._runtime = runtime
         worker._deferred_draft_kv = None
@@ -782,6 +783,23 @@ class TestDSparkWorkerRuntime(CustomTestCase):
             worker.forward_batch_generation(batch(ForwardMode.EXTEND)), "prefill"
         )
         self.assertEqual(len(rounds), 2)
+
+    def test_placement_wraps_one_complete_dspark_round(self):
+        order = []
+        worker = self._worker()
+        worker._ptv3_placement = SimpleNamespace(
+            start_step=lambda: order.append("start"),
+            finish_step=lambda: order.append("finish"),
+        )
+
+        def step(batch, on_publish, proxy):
+            order.append("step")
+            return batch
+
+        worker._forward_draft_step = step
+        batch = object()
+        self.assertIs(worker.forward_batch_generation(batch), batch)
+        self.assertEqual(order, ["start", "step", "finish"])
 
     def test_clearing_the_cache_resets_the_runtime(self):
         resets = []

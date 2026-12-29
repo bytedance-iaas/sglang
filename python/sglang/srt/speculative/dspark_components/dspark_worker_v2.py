@@ -206,6 +206,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
     _runtime = None
+    _ptv3_placement = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -243,6 +244,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         )
         self._is_pd_prefill = get_disagg().disaggregation_mode == "prefill"
+        if os.environ.get("THETA_PTV3_EPLB") == "1":
+            from iaas_kernels.integrations.ptv3_eplb import runtime_for
+
+            from sglang.srt.distributed.parallel_state import get_moe_ep_group
+
+            self._ptv3_placement = runtime_for(
+                get_moe_ep_group().device_group, prefill=self._is_pd_prefill
+            )
         self._decode_graph_allowed = (
             get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and not self._is_pd_prefill
@@ -988,18 +997,13 @@ class DSparkWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             return batch_output
-        # A single hook per DP-synchronized round, outside the captured graph.
-        if os.environ.get("THETA_PTV3_EPLB") == "1":
-            from iaas_kernels.integrations import ptv3_eplb
-
-            if self._is_pd_prefill:
-                ptv3_eplb.start_step(prefill=True)
-            else:
-                ptv3_eplb.start_step()
-            result = self._forward_draft_step(batch, on_publish, pp_proxy_tensors)
-            ptv3_eplb.finish_step()
-        else:
-            result = self._forward_draft_step(batch, on_publish, pp_proxy_tensors)
+        # One placement update per DP-synchronized round, outside the captured graph.
+        placement = self._ptv3_placement
+        if placement is not None:
+            placement.start_step()
+        result = self._forward_draft_step(batch, on_publish, pp_proxy_tensors)
+        if placement is not None:
+            placement.finish_step()
         if is_war_barrier_enabled():
             # The draft phases read shared buffers after the target's own event.
             read_done = torch.get_device_module(self.device).Event()

@@ -46,7 +46,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-_ptv3_fit_prefill = os.getenv("THETA_PTV3_EPLB_ROLE") == "prefill"
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
 _is_hip = is_hip()
@@ -237,7 +236,6 @@ _iaas_enabled = os.environ.get("THETA_IAAS_SM90") == "1"
 _iaas_seen = set()
 _ptv3_shared_prefill = (
     _iaas_enabled
-    and _ptv3_fit_prefill
     and os.getenv("THETA_PTV3_PREFILL_SHARED", "1") == "1"
 )
 
@@ -302,7 +300,7 @@ def should_fuse_mega_moe_shared_experts(moe: DeepseekV2MoE) -> bool:
 
 def _ptv3_shared_inputs(moe, x, forward_batch):
     """Local FP8 expert, outside the EPLB slots. Uniform CP8 R4 shards only."""
-    if not _ptv3_shared_prefill or get_is_capture_mode():
+    if get_is_capture_mode():
         return None
     meta = getattr(forward_batch, "attn_cp_metadata", None)
     rows = getattr(meta, "per_rank_actual_token", None)
@@ -373,7 +371,9 @@ def forward_mega_moe(
         )
 
     num_tokens = hidden_states.shape[0]
-    local_shared = _ptv3_shared_inputs(moe, hidden_states, forward_batch)
+    local_shared = None
+    if _ptv3_shared_prefill and moe.experts._iaas.prefill:
+        local_shared = _ptv3_shared_inputs(moe, hidden_states, forward_batch)
     fused_shared = moe.mega_shared_l1_weights is not None or local_shared is not None
     fork_mega_moe = (
         moe.alt_stream is not None
@@ -680,19 +680,24 @@ def run_mega_routed_experts(
             mega_l1_weights=experts.mega_l1_weights, mega_l2_weights=experts.mega_l2_weights,
         )
         topk = SimpleNamespace(topk_ids=topk_ids, topk_weights=topk_weights)
-        if _ptv3_fit_prefill and not get_is_capture_mode():
-            # All ranks see the same CP metadata, including compact late tails.
-            meta = getattr(forward_batch, "attn_cp_metadata", None)
-            topk.ptv3_cp_rows = getattr(meta, "per_rank_actual_token", None)
-        topk.ptv3_prefill_shared = ptv3_shared
-        result = adapter.forward(view, hidden_states, topk)
+        if adapter.prefill:
+            # Gate fitting on rank-uniform metadata. Capture and missing metadata
+            # retain the hash path, even on a small or empty local shard.
+            meta = None if get_is_capture_mode() else getattr(forward_batch, "attn_cp_metadata", None)
+            result = adapter.forward(
+                view, hidden_states, topk,
+                cp_rows=getattr(meta, "per_rank_actual_token", None),
+                shared=ptv3_shared,
+            )
+        else:
+            result = adapter.forward(view, hidden_states, topk)
         key = (experts.num_experts, top_k, bool(get_is_capture_mode()))
         if key not in _iaas_seen:
             _iaas_seen.add(key)
             logger.info("IAAS_RUN op=%s EP=%s transport=%s E=%d topk=%d capture=%s rows=%d scale=%s clamp=%s",
-                        adapter.kernels.fp8_fp4_mega_moe.__name__, experts.moe_ep_size,
+                        adapter.op.__name__, experts.moe_ep_size,
                         adapter.transport, *key, num_tokens, routed_scaling_factor, activation_clamp)
-        if os.getenv("THETA_PTV3_EPLB_ROLE") == "prefill" and num_tokens >= 512:
+        if adapter.prefill and num_tokens >= 512:
             # Log each distinct large CP shape once per rank, never touch GPU data.
             shape_key = ("prefill", experts.num_experts, num_tokens)
             if shape_key not in _iaas_seen:
@@ -931,7 +936,8 @@ def _mega_moe_sf_as_fp32(sf: torch.Tensor) -> torch.Tensor:
 
 def build_mega_moe_experts_weights(experts) -> None:
     if _iaas_enabled:
-        from iaas_kernels.integrations.sglang_moe import SM90MegaMoE
+        from iaas_kernels.integrations.sglang_moe import SM90MegaMoE, SM90MegaMoEPrefill
+        from sglang.srt.runtime_context import get_disagg
 
         if hasattr(experts, "_iaas"):
             return
@@ -939,7 +945,10 @@ def build_mega_moe_experts_weights(experts) -> None:
             raise RuntimeError("IAAS requires SM90 and EP8 in this experiment")
         method = experts.quant_method
         previous = getattr(method, "fuse_routed_scaling_factor_in_topk", False)
-        adapter = SM90MegaMoE(experts, transport="nvlink")
+        # Bind the role once, before packing weights / allocating a workspace.
+        prefill = get_disagg().disaggregation_mode == "prefill"
+        backend = SM90MegaMoEPrefill if prefill else SM90MegaMoE
+        adapter = backend(experts, transport="nvlink")
         method.fuse_routed_scaling_factor_in_topk = previous
         assert adapter.fp4
         adapter.prepare_weights(experts)
